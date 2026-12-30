@@ -1,0 +1,1265 @@
+#!/usr/bin/lua
+-- Copyright (C) 2022-2025 xiaorouji
+-- Copyright (C) 2026 Openwrt-Passwall Organization
+--
+-- RPCD backend exposing PassWall 2 operations over ubus ("luci.passwall2").
+
+-- Handle "list" before loading any modules so rpcd registration never depends
+-- on external Lua libraries or luci.jsonc.stringify({}) semantics.
+if arg and arg[1] == "list" then
+	io.write([=[{
+	"get_env": {"cache_keys": ["str"]},
+	"get_network_info": {},
+	"get_valid_nodes": {},
+	"get_node": {"id": "str"},
+	"get_shunt_rules": {"id": "str"},
+	"get_now_use_node": {},
+	"get_rule_status": {},
+	"read_file": {"path": "str"},
+	"write_file": {"path": "str", "content": "str"},
+	"add_node": {"group": "str", "leave_type_unset": true},
+	"copy_node": {"section": "str"},
+	"set_node": {"type": "str", "config": "str", "section": "str"},
+	"update_config": {"id": "str", "data": "str"},
+	"clear_all_nodes": {},
+	"delete_select_nodes": {"ids": "str", "commit": true},
+	"reassign_group": {"ids": "str", "group": "str"},
+	"save_node_list_opt": {"option": "str", "value": "str"},
+	"link_add_node": {"chunk": "str", "chunk_index": 0, "total_chunks": 0, "group": "str"},
+	"socks_autoswitch_add_node": {"id": "str", "key": "str"},
+	"socks_autoswitch_remove_node": {"id": "str", "key": "str"},
+	"add_shunt_rule": {"add_name": "str", "group": "str"},
+	"delete_select_shunt_rules": {"ids": "str", "commit": true},
+	"reorder_sections": {"config": "str", "order": ["str"]},
+	"index_status": {},
+	"haproxy_status": {},
+	"socks_status": {"index": 0, "id": "str"},
+	"connect_status": {"url": "str"},
+	"ping_node": {"index": 0, "address": "str", "port": "str", "type": "str"},
+	"urltest_node": {"index": 0, "id": "str"},
+	"gen_client_config": {"id": "str"},
+	"get_log": {},
+	"clear_log": {},
+	"get_redir_log": {"id": "str"},
+	"get_socks_log": {"name": "str"},
+	"update_rules": {"update": "str"},
+	"rollback_rules": {"type": "str"},
+	"flush_set": {"reload": true},
+	"geo_view": {"action": "str", "value": "str"},
+	"subscribe_del_node": {"remark": "str"},
+	"subscribe_del_all": {},
+	"subscribe_manual": {"section": "str", "url": "str"},
+	"subscribe_manual_all": {"sections": "str", "urls": "str"},
+	"server_status": {"index": 0, "id": "str"},
+	"server_update_config": {"id": "str", "data": "str"},
+	"server_log": {"id": "str"},
+	"server_get_log": {},
+	"server_clear_log": {},
+	"app_version": {},
+	"app_check": {},
+	"app_update": {"id": "str", "task": "str", "url": "str", "size": "str", "total_size": "str", "part": 0, "force": "str", "languages": "str"},
+	"com_version": {"name": "str"},
+	"com_check": {"name": "str"},
+	"com_update": {"name": "str", "task": "str", "id": "str", "url": "str", "size": "str", "total_size": "str", "file": "str", "subfix": "str"},
+	"create_backup": {},
+	"restore_backup": {"filename": "str", "chunk": "str", "chunk_index": 0, "total_chunks": 0},
+	"reset_config": {},
+	"show_menu": {},
+	"hide_menu": {},
+	"fetch_certsha256": {"id": "str"},
+	"gen_wireguard_key": {},
+	"gen_uuid": {},
+	"gen_random_char": {"length": 0}
+}
+]=])
+	os.exit(0)
+end
+
+if not arg or arg[1] ~= "call" then
+	os.exit(1)
+end
+
+local function json_escape(s)
+	s = tostring(s or "")
+	s = s:gsub("\\", "\\\\")
+		:gsub('"', '\\"')
+		:gsub("\b", "\\b")
+		:gsub("\f", "\\f")
+		:gsub("\n", "\\n")
+		:gsub("\r", "\\r")
+		:gsub("\t", "\\t")
+		:gsub("[%z\1-\31]", function(c)
+			return string.format("\\u%04x", c:byte())
+		end)
+	return s
+end
+
+local function safe_require_all()
+	return {
+		api = require "luci.passwall2.api",
+		com = require "luci.passwall2.com",
+		jsonc = require "luci.jsonc",
+		util = require "luci.util",
+		sys = require "luci.sys",
+		fs = require "nixio.fs",
+		nixio = require "nixio",
+		i18n = require "luci.i18n"
+	}
+end
+
+local deps_ok, deps = pcall(safe_require_all)
+if not deps_ok then
+	io.write('{"code":0,"error":"' .. json_escape(deps) .. '"}\n')
+	os.exit(0)
+end
+
+local api = deps.api
+local com = deps.com
+local jsonc = deps.jsonc
+local util = deps.util
+local sys = deps.sys
+local fs = deps.fs
+local nixio = deps.nixio
+local i18n = deps.i18n
+
+local appname = api.appname
+local c_config = api.c_config
+local s_config = api.s_config
+local uci = api.uci
+local uci_get, uci_set, uci_del, uci_foreach, uci_save =
+	api.uci_get_c, api.uci_set_c, api.uci_del_c, api.uci_foreach_c, api.uci_save_c
+
+local MENU_FILE = "/usr/share/luci/menu.d/luci-app-passwall2.json"
+
+local backup_files = {
+	"/etc/config/passwall2",
+	"/etc/config/passwall2_server",
+	"/usr/share/passwall2/domains_excluded"
+}
+
+local allowed_rw_files = {
+	["/usr/share/passwall2/direct_ip"] = true,
+	["/usr/share/passwall2/domains_excluded"] = true
+}
+
+local function write_json(obj)
+	io.write(jsonc.stringify(obj or {}) .. "\n")
+end
+
+local function read_input()
+	local raw = io.read("*a") or ""
+	if raw == "" then return {} end
+	local parsed = jsonc.parse(raw)
+	if type(parsed) == "table" then return parsed end
+	return {}
+end
+
+local function shellquote(s)
+	return util.shellquote(tostring(s or ""))
+end
+
+local function safe_id(s)
+	return type(s) == "string" and s:match("^[%w_%-@%[%]%.]+$") ~= nil
+end
+
+local function safe_basename(s)
+	if type(s) ~= "string" or s == "" then return nil end
+	local b = s:match("([^/\\]+)$")
+	if not b or b == "." or b == ".." or b:find("%z") then return nil end
+	return b
+end
+
+local function set_menu_visibility(hidden)
+	local raw = fs.readfile(MENU_FILE)
+	if not raw then return false end
+	local data = jsonc.parse(raw)
+	if type(data) ~= "table" or type(data["admin/services/passwall2"]) ~= "table" then
+		return false
+	end
+	if hidden then
+		data["admin/services/passwall2"]["title"] = nil
+	else
+		data["admin/services/passwall2"]["title"] = "PassWall 2"
+	end
+	return fs.writefile(MENU_FILE, jsonc.stringify(data, true) .. "\n") ~= nil
+end
+
+local function get_cursor(cfg)
+	if cfg == s_config then return s_config end
+	return c_config
+end
+
+local function add_is_ipv6_key(o, show_node_info)
+	if o and o.address and show_node_info == "1" then
+		local f = api.get_ipv6_full(o.address)
+		if f ~= "" then
+			o.ipv6 = true
+			o.full_address = f
+		end
+	end
+end
+
+local function get_cache_map(keys)
+	local result = {}
+	if type(keys) == "table" then
+		for _, k in ipairs(keys) do
+			if type(k) == "string" and k ~= "" then
+				local v = api.get_cache_var(k)
+				if v and v ~= "" then result[k] = v end
+			end
+		end
+	end
+	return result
+end
+
+local handlers = {}
+
+function handlers.get_env(args)
+	local has_tproxy, has_ipv6_tproxy = api.get_transparent_proxy_support()
+	local coms = {}
+	for _, k in ipairs(com.order) do
+		local v = com[k]
+		coms[#coms + 1] = {
+			key = k,
+			name = v.name,
+			default_path = v.default_path or ("/usr/bin/" .. k)
+		}
+	end
+
+	local bins = {}
+	for _, b in ipairs({
+		"sslocal", "ssserver", "ssr-local", "ssr-server",
+		"xray-plugin", "v2ray-plugin", "obfs-local", "shadow-tls",
+		"tcping", "geoview", "haproxy"
+	}) do
+		bins[b] = api.is_finded(b) and true or false
+	end
+
+	local has_singbox = api.finded_com("sing-box") and true or false
+	local has_xray = api.finded_com("xray") and true or false
+	local has_geoview = api.finded_com("geoview") and true or false
+	local xray_version = has_xray and (api.get_app_version("xray") or "") or ""
+	local singbox_version = has_singbox and (api.get_app_version("sing-box") or "") or ""
+	local singbox_tags = has_singbox and (api.get_singbox_tags() or "") or ""
+
+	local geo_dir = (uci_get("@global_rules[0]", "v2ray_location_asset") or "/usr/share/v2ray/"):match("^(.*)/") or "/usr/share/v2ray"
+	local geosite_path = geo_dir .. "/geosite.dat"
+	local geoip_path = geo_dir .. "/geoip.dat"
+
+	local cache_keys = args.cache_keys or { "ACL_acl_default_node" }
+	uci_foreach("socks", function(s)
+		cache_keys[#cache_keys + 1] = s[".name"]
+	end)
+
+	return {
+		appname = appname,
+		tmp_path = api.TMP_PATH,
+		s_tmp_path = api.S_TMP_PATH,
+		has_singbox = has_singbox,
+		has_xray = has_xray,
+		has_geoview = has_geoview,
+		has_haproxy = bins["haproxy"],
+		has_sslocal = bins["sslocal"],
+		has_ssserver = bins["ssserver"],
+		has_ssr_local = bins["ssr-local"],
+		has_ssr_server = bins["ssr-server"],
+		has_tcping = bins["tcping"],
+		has_tproxy = has_tproxy and true or false,
+		has_ipv6_tproxy = has_ipv6_tproxy and true or false,
+		bins = bins,
+		xray_version = xray_version,
+		xray_has_hy2 = has_xray and api.compare_versions(xray_version, ">=", "26.1.13") or false,
+		singbox_version = singbox_version,
+		singbox_tags = singbox_tags,
+		com_order = com.order,
+		coms = coms,
+		app_version = api.get_version() or "",
+		has_geo_files = (fs.access(geosite_path) and fs.access(geoip_path)) and true or false,
+		has_old_geoip = fs.access("/tmp/bak_v2ray/geoip.dat") and true or false,
+		has_old_geosite = fs.access("/tmp/bak_v2ray/geosite.dat") and true or false,
+		is_hidden = (uci_get("@global[0]", "hide_from_luci") == "1"),
+		cache_vars = get_cache_map(cache_keys)
+	}
+end
+
+function handlers.get_network_info()
+	local devices = api.get_network_devices() or {}
+	local networks = {}
+	uci:foreach("network", "interface", function(sec)
+		local name = sec[".name"]
+		if name and name ~= "loopback" then
+			networks[#networks + 1] = name
+		end
+	end)
+	local mac_hints = {}
+	sys.net.mac_hints(function(mac, ip)
+		mac_hints[#mac_hints + 1] = { mac = mac, ip = ip }
+	end)
+	table.sort(mac_hints, function(a, b)
+		if #a.ip < #b.ip then return true
+		elseif #a.ip == #b.ip then return a.ip < b.ip
+		end
+		return false
+	end)
+	local zones = {}
+	uci:foreach("firewall", "zone", function(sec)
+		if sec.name and sec.name ~= "" then
+			zones[#zones + 1] = sec.name
+		end
+	end)
+	local users = api.split(sys.exec("cut -d: -f1 /etc/passwd | grep -E -v '^root$'") or "", "\n") or {}
+	local groups = api.split(sys.exec("cut -d: -f1 /etc/group | grep -E -v '^(root|psw2_direct)$'") or "", "\n") or {}
+	local clean_users, clean_groups = {}, {}
+	for _, u in ipairs(users) do
+		u = api.trim(u)
+		if u ~= "" then clean_users[#clean_users + 1] = u end
+	end
+	for _, g in ipairs(groups) do
+		g = api.trim(g)
+		if g ~= "" then clean_groups[#clean_groups + 1] = g end
+	end
+	return {
+		devices = devices,
+		networks = networks,
+		mac_hints = mac_hints,
+		firewall_zones = zones,
+		users = clean_users,
+		groups = clean_groups
+	}
+end
+
+function handlers.get_valid_nodes()
+	local valid = api.get_valid_nodes() or {}
+	local node_list = api.get_node_list(valid) or {}
+	return {
+		nodes = valid,
+		node_list = node_list
+	}
+end
+
+function handlers.get_node(args)
+	local show_node_info = uci_get("@global_other[0]", "show_node_info") or "0"
+	if args.id and args.id ~= "" then
+		local result = uci_get(args.id) or {}
+		add_is_ipv6_key(result, show_node_info)
+		return { node = result }
+	end
+	local default_nodes, other_nodes, result = {}, {}, {}
+	uci_foreach("nodes", function(t)
+		add_is_ipv6_key(t, show_node_info)
+		if not t.group or t.group == "" then
+			default_nodes[#default_nodes + 1] = t
+		else
+			other_nodes[#other_nodes + 1] = t
+		end
+	end)
+	for i = 1, #default_nodes do result[#result + 1] = default_nodes[i] end
+	for i = 1, #other_nodes do result[#result + 1] = other_nodes[i] end
+	return { nodes = result }
+end
+
+function handlers.get_shunt_rules(args)
+	if args.id and args.id ~= "" then
+		return { rule = uci_get(args.id) or {} }
+	end
+	local default_items, other_items, result = {}, {}, {}
+	uci_foreach("shunt_rules", function(t)
+		if not t.group or t.group == "" then
+			default_items[#default_items + 1] = t
+		else
+			other_items[#other_items + 1] = t
+		end
+	end)
+	for i = 1, #default_items do result[#result + 1] = default_items[i] end
+	for i = 1, #other_items do result[#result + 1] = other_items[i] end
+	return { rules = result }
+end
+
+function handlers.get_now_use_node()
+	local e = {}
+	local node = api.get_cache_var("ACL_acl_default_node")
+	if node then e["global"] = node end
+	return e
+end
+
+function handlers.get_rule_status()
+	return {
+		has_old_geoip = fs.access("/tmp/bak_v2ray/geoip.dat") and true or false,
+		has_old_geosite = fs.access("/tmp/bak_v2ray/geosite.dat") and true or false
+	}
+end
+
+function handlers.read_file(args)
+	if not allowed_rw_files[args.path] then
+		return { code = 0, error = "Access denied" }
+	end
+	return { code = 1, content = fs.readfile(args.path) or "" }
+end
+
+function handlers.write_file(args)
+	if not allowed_rw_files[args.path] then
+		return { code = 0, error = "Access denied" }
+	end
+	local content = (args.content or ""):gsub("\r\n", "\n")
+	local ok = fs.writefile(args.path, content)
+	return { code = ok and 1 or 0 }
+end
+
+function handlers.add_node(args)
+	local uid = api.gen_random_char()
+	uci:section(c_config, "nodes", uid)
+	if args.group and args.group ~= "" and args.group ~= "default" then
+		uci_set(uid, "group", args.group)
+	end
+	if args.leave_type_unset then
+		uci_save()
+		return { code = 1, result = uid }
+	end
+	if api.finded_com("sing-box") then
+		uci_set(uid, "type", "sing-box")
+	elseif api.finded_com("xray") then
+		uci_set(uid, "type", "Xray")
+	elseif api.is_finded("sslocal") then
+		uci_set(uid, "type", "SS-Rust")
+	elseif api.is_finded("ssr-local") then
+		uci_set(uid, "type", "SSR")
+	end
+	uci_save(true, true)
+	return { code = 1, result = uid }
+end
+
+function handlers.copy_node(args)
+	local section = args.section
+	if not section or not uci_get(section) then
+		return { code = 0, error = "Node not found" }
+	end
+	local uid = api.gen_random_char()
+	uci:section(c_config, "nodes", uid)
+	for k, v in pairs(uci_get(section)) do
+		if not k:match("^%.") and k ~= "group" then
+			if k == "remarks" then v = (v or "") .. "(1)" end
+			uci_set(uid, k, v)
+		end
+	end
+	uci_set(uid, "add_mode", "1")
+	uci_save()
+	return { code = 1, result = uid }
+end
+
+function handlers.set_node(args)
+	if not args.type or not args.config or not args.section then
+		return { code = 0 }
+	end
+	uci_set(args.type, args.config, args.section)
+	uci_save(true, true)
+	return { code = 1 }
+end
+
+function handlers.update_config(args)
+	local id = args.id
+	local data_t = args.data and jsonc.parse(args.data) or {}
+	if id and id ~= "" and type(data_t) == "table" and next(data_t) then
+		for k, v in pairs(data_t) do
+			uci_set(id, k, v)
+		end
+		uci_save()
+		return { code = 1 }
+	end
+	return { code = 0 }
+end
+
+function handlers.clear_all_nodes()
+	uci_set("@global[0]", "enabled", "0")
+	uci_set("@global[0]", "socks_enabled", "0")
+	uci_set("@global_haproxy[0]", "balancing_enable", "0")
+	uci_del("@global[0]", "node")
+	uci_foreach("socks", function(t)
+		uci_del(t[".name"])
+	end)
+	uci_foreach("haproxy_config", function(t)
+		uci_del(t[".name"])
+	end)
+	uci_foreach("acl_rule", function(t)
+		uci_del(t[".name"], "node")
+	end)
+	uci_foreach("nodes", function(node)
+		uci_del(node[".name"])
+	end)
+	uci_foreach("subscribe_list", function(t)
+		uci_del(t[".name"], "md5")
+		uci_del(t[".name"], "chain_proxy")
+		uci_del(t[".name"], "preproxy_node")
+		uci_del(t[".name"], "to_node")
+	end)
+	uci_save(true, true)
+	return { code = 1 }
+end
+
+function handlers.delete_select_nodes(args)
+	local ids = args.ids or ""
+	local selected = {}
+	for id in ids:gmatch("[^,]+") do
+		selected[id] = true
+	end
+	if not next(selected) then
+		return { code = 1 }
+	end
+
+	local function remove_selected_from_list(t, option)
+		local values = t[option]
+		if not values then return end
+		if type(values) ~= "table" then values = { values } end
+		local remaining = {}
+		for _, id in ipairs(values) do
+			if not selected[id] then remaining[#remaining + 1] = id end
+		end
+		if #remaining < #values then
+			uci_set(t[".name"], option, remaining)
+		end
+	end
+
+	local function clear_chain_proxy(t)
+		local preproxy_removed = selected[t.preproxy_node]
+		local to_node_removed = selected[t.to_node]
+		if preproxy_removed then uci_del(t[".name"], "preproxy_node") end
+		if to_node_removed then uci_del(t[".name"], "to_node") end
+		if preproxy_removed or to_node_removed then uci_del(t[".name"], "chain_proxy") end
+	end
+
+	local nodes_to_delete, subscription_groups = {}, {}
+	uci_foreach("nodes", function(t)
+		local id = t[".name"]
+		if selected[id] then
+			nodes_to_delete[#nodes_to_delete + 1] = id
+			if t.add_mode == "2" and t.group and t.group ~= "" then
+				subscription_groups[t.group] = true
+			end
+			return
+		end
+		clear_chain_proxy(t)
+		remove_selected_from_list(t, "urltest_node")
+		remove_selected_from_list(t, "balancing_node")
+		if selected[t.fallback_node] then uci_del(id, "fallback_node") end
+	end)
+
+	if selected[uci_get("@global[0]", "node")] then
+		uci_del("@global[0]", "node")
+	end
+
+	local replacement_node
+	uci_foreach("socks", function(t)
+		local id = t[".name"]
+		remove_selected_from_list(t, "autoswitch_backup_node")
+		if selected[t.node] then
+			if replacement_node == nil then
+				local node = api.get_random_normal_node(nodes_to_delete)
+				replacement_node = node and node[".name"] or false
+			end
+			if replacement_node then
+				uci_set(id, "node", replacement_node)
+			else
+				uci_set(id, "enabled", "0")
+			end
+		end
+	end)
+
+	local haproxy_to_delete = {}
+	uci_foreach("haproxy_config", function(t)
+		if selected[t.lbss] then haproxy_to_delete[#haproxy_to_delete + 1] = t[".name"] end
+	end)
+	for _, id in ipairs(haproxy_to_delete) do uci_del(id) end
+
+	uci_foreach("acl_rule", function(t)
+		if selected[t.node] then uci_del(t[".name"], "node") end
+	end)
+
+	uci_foreach("subscribe_list", function(t)
+		clear_chain_proxy(t)
+		if subscription_groups[t.remark] then uci_del(t[".name"], "md5") end
+	end)
+
+	for _, id in ipairs(nodes_to_delete) do uci_del(id) end
+
+	if args.commit == false then
+		uci_save()
+	else
+		uci_save(true, true)
+	end
+	return { code = 1 }
+end
+
+function handlers.reassign_group(args)
+	local ids = args.ids or ""
+	local group = args.group or "default"
+	for id in ids:gmatch("([^,]+)") do
+		if safe_id(id) then
+			if group ~= "" and group ~= "default" then
+				api.sh_uci_set(c_config, id, "group", group)
+			else
+				api.sh_uci_del(c_config, id, "group")
+			end
+		end
+	end
+	api.sh_uci_commit(c_config)
+	return { status = "ok" }
+end
+
+function handlers.save_node_list_opt(args)
+	local option = args.option or ""
+	local value = args.value or ""
+	if option ~= "" and safe_id(option) then
+		api.sh_uci_set(c_config, "@global_other[0]", option, value, true)
+	end
+	return { status = "ok" }
+end
+
+function handlers.link_add_node(args)
+	local tmp_file = "/tmp/links.conf"
+	local chunk = args.chunk
+	local chunk_index = tonumber(args.chunk_index)
+	local total_chunks = tonumber(args.total_chunks)
+	local group = args.group or "default"
+	if chunk ~= nil and chunk_index ~= nil and total_chunks ~= nil then
+		local mode = (chunk_index == 0) and "w" or "a"
+		local f = io.open(tmp_file, mode)
+		if not f then return { code = 0, error = "Failed to open temp file" } end
+		f:write(chunk)
+		f:close()
+		if chunk_index + 1 == total_chunks then
+			sys.call("lua /usr/share/passwall2/subscribe.lua add " .. shellquote(group) .. " >/dev/null 2>&1")
+		end
+		return { code = 1 }
+	end
+	return { code = 0 }
+end
+
+function handlers.socks_autoswitch_add_node(args)
+	local id, key = args.id, args.key
+	if id and id ~= "" and key and key ~= "" then
+		uci_set(id, "enable_autoswitch", "1")
+		local new_list = uci_get(id, "autoswitch_backup_node") or {}
+		if type(new_list) ~= "table" then new_list = { new_list } end
+		for i = #new_list, 1, -1 do
+			if (uci_get(new_list[i], "remarks") or ""):find(key, 1, true) then
+				table.remove(new_list, i)
+			end
+		end
+		for _, e in ipairs(api.get_valid_nodes()) do
+			if e.node_type == "normal" and (e["remark"] or ""):find(key, 1, true) then
+				table.insert(new_list, e.id)
+			end
+		end
+		uci_set(id, "autoswitch_backup_node", new_list)
+		uci_save()
+		return { code = 1 }
+	end
+	return { code = 0 }
+end
+
+function handlers.socks_autoswitch_remove_node(args)
+	local id, key = args.id, args.key
+	if id and id ~= "" and key and key ~= "" then
+		uci_set(id, "enable_autoswitch", "1")
+		local new_list = uci_get(id, "autoswitch_backup_node") or {}
+		if type(new_list) ~= "table" then new_list = { new_list } end
+		for i = #new_list, 1, -1 do
+			if (uci_get(new_list[i], "remarks") or ""):find(key, 1, true) then
+				table.remove(new_list, i)
+			end
+		end
+		uci_set(id, "autoswitch_backup_node", new_list)
+		uci_save()
+		return { code = 1 }
+	end
+	return { code = 0 }
+end
+
+function handlers.add_shunt_rule(args)
+	local add_name = args.add_name
+	local uid = add_name
+	if add_name and add_name ~= "" then
+		if not safe_id(add_name) then
+			return { code = 0, data = { message = i18n.translate("Invalid ID.") } }
+		end
+		if uci_get(uid) then
+			return { code = 0, data = { message = i18n.translate("This ID already exists.") } }
+		end
+	else
+		uid = api.gen_random_char()
+	end
+	uci:section(c_config, "shunt_rules", uid)
+	if args.group and args.group ~= "" and args.group ~= "default" then
+		uci_set(uid, "group", args.group)
+	end
+	uci_save()
+	return { code = 1, data = { uid = uid } }
+end
+
+function handlers.delete_select_shunt_rules(args)
+	local ids = args.ids or ""
+	for w in ids:gmatch("[^,]+") do
+		uci_foreach("nodes", function(s)
+			if s["protocol"] == "_shunt" then uci_del(s[".name"], w) end
+		end)
+		uci_del(w)
+	end
+	if args.commit == false then
+		uci_save()
+	else
+		uci_save(true, true)
+	end
+	return { code = 1 }
+end
+
+function handlers.reorder_sections(args)
+	local cfg = get_cursor(args.config)
+	local order = args.order
+	if type(order) ~= "table" then return { code = 0 } end
+	for idx, name in ipairs(order) do
+		if type(name) == "string" and name ~= "" then
+			uci:reorder(cfg, name, idx - 1)
+		end
+	end
+	uci:save(cfg)
+	uci:commit(cfg)
+	return { code = 1 }
+end
+
+function handlers.index_status()
+	local running = sys.call(string.format(
+		"/bin/busybox top -bn1 | grep -v 'grep' | grep %s | grep '/acl_default\\.json' >/dev/null",
+		shellquote(api.TMP_PATH .. "/bin/")
+	)) == 0
+	return { global_status = running }
+end
+
+function handlers.haproxy_status()
+	local running = sys.call(string.format(
+		"/bin/busybox top -bn1 | grep -v grep | grep %s | grep haproxy >/dev/null",
+		shellquote(appname .. "/bin/")
+	)) == 0
+	return { status = running }
+end
+
+function handlers.socks_status(args)
+	local id = args.id or ""
+	local res = { index = args.index or 0, socks_status = false, use_http = 0, http_status = false }
+	if id == "" then return res end
+	res.socks_status = sys.call(string.format(
+		"/bin/busybox top -bn1 | grep -v -E 'grep|acl/|acl_' | grep %s | grep -F %s >/dev/null",
+		shellquote(appname .. "/bin/"), shellquote(id)
+	)) == 0
+	local use_http = tonumber(uci_get(id, "http_port") or "0") or 0
+	if use_http > 0 then
+		res.use_http = 1
+		res.http_status = sys.call(string.format(
+			"/bin/busybox top -bn1 | grep -v -E 'grep|acl/|acl_' | grep %s | grep -F %s | grep -E '\\+http|_http' >/dev/null",
+			shellquote(appname .. "/bin/"), shellquote(id)
+		)) == 0
+	end
+	return res
+end
+
+function handlers.connect_status(args)
+	local e = { use_time = "" }
+	local url = args.url or ""
+	if url == "" then return e end
+	local result = sys.exec(string.format(
+		"curl --connect-timeout 3 -o /dev/null -I -sk -A 'Mozilla/5.0' -w '%%{http_code}:%%{time_appconnect}' %s",
+		shellquote(url)
+	)) or ""
+	local code_s, t_s = result:match("^(%d+):([%d%.]+)")
+	local code = tonumber(code_s) or 0
+	local use_time = tonumber(t_s)
+	if code ~= 0 and use_time then
+		if t_s:find("%.") then
+			e.use_time = string.format("%.2f", use_time * 1000)
+		else
+			e.use_time = string.format("%.2f", use_time / 1000)
+		end
+		e.ping_type = "curl"
+	end
+	return e
+end
+
+function handlers.ping_node(args)
+	local address = args.address or ""
+	local port = args.port or ""
+	local ptype = args.type or "icmp"
+	local e = { index = args.index or 0, ping = "" }
+	if address == "" then return e end
+	if ptype == "tcping" and api.is_finded("tcping") then
+		if api.is_ipv6(address) then address = api.get_ipv6_only(address) end
+		e.ping = api.sh_as_direct(string.format(
+			"tcping -q -c 1 -i 1 -t 2 -p %s %s 2>&1 | grep -o 'time=[0-9]*' | awk -F '=' '{print $2}' 2>/dev/null",
+			shellquote(port), shellquote(address)
+		))
+	else
+		e.ping = api.sh_as_direct(string.format(
+			"ping -c 1 -W 1 %s 2>&1 | grep -o 'time=[0-9]*' | awk -F '=' '{print $2}' 2>/dev/null",
+			shellquote(address)
+		))
+	end
+	return e
+end
+
+function handlers.urltest_node(args)
+	local e = { index = args.index or 0, use_time = "" }
+	local id = args.id or ""
+	if id == "" then return e end
+	local result = sys.exec(string.format(
+		"/usr/share/passwall2/test.sh url_test_node %s urltest_node",
+		shellquote(id)
+	)) or ""
+	local code_s, t_s = result:match("^(%d+):([%d%.]+)")
+	local code = tonumber(code_s) or 0
+	local use_time = tonumber(t_s)
+	if code ~= 0 and use_time then
+		if t_s:find("%.") then
+			e.use_time = string.format("%.2f", use_time * 1000)
+		else
+			e.use_time = string.format("%.2f", use_time / 1000)
+		end
+	end
+	return e
+end
+
+function handlers.gen_client_config(args)
+	local id = safe_basename(args.id or "")
+	if not id then return { code = 0, error = "Invalid id" } end
+	local config_file = api.TMP_PATH .. "/config_" .. id
+	sys.call(string.format(
+		"/usr/share/passwall2/app.sh run_socks flag=%s node=%s bind=127.0.0.1 socks_port=1080 config_file=%s no_run=1 >/dev/null 2>&1",
+		shellquote("config_" .. id), shellquote(id), shellquote(config_file)
+	))
+	if fs.access(config_file) then
+		local content = fs.readfile(config_file) or ""
+		fs.remove(config_file)
+		return { code = 1, content = content }
+	end
+	return { code = 0, error = "Config generation failed" }
+end
+
+function handlers.get_log()
+	local content = fs.readfile("/tmp/log/passwall2.log") or ""
+	return { content = content }
+end
+
+function handlers.clear_log()
+	fs.writefile("/tmp/log/passwall2.log", "\n")
+	return { code = 1 }
+end
+
+function handlers.get_redir_log(args)
+	local id = safe_basename(args.id or "")
+	if not id then return { code = 0, content = "" } end
+	local file_path = api.TMP_PATH .. "/acl/" .. id .. ".log"
+	if fs.access(file_path) then
+		local content = sys.exec("tail -n 5000 " .. shellquote(file_path)) or ""
+		return { code = 1, content = content }
+	end
+	return { code = 0, error = i18n.translate("Not enabled log") }
+end
+
+function handlers.get_socks_log(args)
+	local name = safe_basename(args.name or "")
+	if not name then return { code = 0, content = "" } end
+	local file_path = api.TMP_PATH .. "/" .. name .. ".log"
+	if fs.access(file_path) then
+		local content = sys.exec("tail -n 5000 " .. shellquote(file_path)) or ""
+		return { code = 1, content = content }
+	end
+	return { code = 0, error = i18n.translate("Not enabled log") }
+end
+
+function handlers.update_rules(args)
+	local update = args.update or ""
+	if update == "" then
+		return { code = 0, data = { message = "missing update target" } }
+	end
+	sys.call("lua /usr/share/passwall2/rule_update.lua log " .. shellquote(update) .. " > /dev/null 2>&1 &")
+	return { code = 1 }
+end
+
+function handlers.rollback_rules(args)
+	local arg_type = args.type
+	if arg_type ~= "geoip" and arg_type ~= "geosite" then
+		return { code = 0 }
+	end
+	local bak_dir = "/tmp/bak_v2ray/"
+	local geo_dir = uci_get("@global_rules[0]", "v2ray_location_asset") or "/usr/share/v2ray/"
+	fs.move(bak_dir .. arg_type .. ".dat", geo_dir .. arg_type .. ".dat")
+	fs.rmdir(bak_dir)
+	uci_set("@global[0]", "flush_set", "1")
+	uci_save(true)
+	return { code = 1 }
+end
+
+function handlers.flush_set(args)
+	if args.reload then
+		uci_set("@global[0]", "flush_set", "1")
+		uci_save(true, true)
+	else
+		api.sh_uci_set(c_config, "@global[0]", "flush_set", "1", true)
+	end
+	return { code = 1 }
+end
+
+function handlers.geo_view(args)
+	local action = args.action or ""
+	local value = args.value or ""
+	if value == "" then
+		return { content = i18n.translate("Please enter query content!") }
+	end
+	local function get_rules(str, gtype)
+		local rules = {}
+		uci_foreach("shunt_rules", function(s)
+			local list = (gtype == "geoip") and s.ip_list or s.domain_list
+			for line in string.gmatch(list or "", "[^\r\n]+") do
+				if line ~= "" and not line:find("#") then
+					local _, main = line:match("^(.-):(.*)")
+					if not main then main = line end
+					if gtype == "geoip" and (api.datatypes.ipaddr(str) or api.datatypes.ip6addr(str)) then
+						if main:find(str, 1, true) then
+							rules[#rules + 1] = { id = s[".name"], group = s.group or i18n.translate("default") }
+						end
+					elseif main == str then
+						rules[#rules + 1] = { id = s[".name"], group = s.group or i18n.translate("default") }
+					end
+				end
+			end
+		end)
+		return rules
+	end
+	local geo_dir = (uci_get("@global_rules[0]", "v2ray_location_asset") or "/usr/share/v2ray/"):match("^(.*)/")
+	local geosite_path = geo_dir .. "/geosite.dat"
+	local geoip_path = geo_dir .. "/geoip.dat"
+	local bin = api.finded_com("geoview")
+	local geo_string = ""
+	if bin and action == "lookup" then
+		local geo_type, file_path
+		if api.datatypes.ipaddr(value) or api.datatypes.ip6addr(value) then
+			geo_type, file_path = "geoip", geoip_path
+		else
+			geo_type, file_path = "geosite", geosite_path
+		end
+		local cmd = string.format("%s -type %s -action lookup -input %s -value %s -lowmem=true",
+			shellquote(bin), shellquote(geo_type), shellquote(file_path), shellquote(value))
+		geo_string = (sys.exec(cmd) or ""):lower()
+		if geo_string ~= "" then
+			local lines, rules, seen = {}, {}, {}
+			for line in geo_string:gmatch("([^\n]+)") do
+				lines[#lines + 1] = geo_type .. ":" .. line
+				for _, r in ipairs(get_rules(line, geo_type)) do
+					if not seen[r.id] then
+						seen[r.id] = true
+						rules[#rules + 1] = string.format("[%s]%s", r.group, r.id)
+					end
+				end
+			end
+			for _, r in ipairs(get_rules(value, geo_type)) do
+				if not seen[r.id] then
+					seen[r.id] = true
+					rules[#rules + 1] = string.format("[%s]%s", r.group, r.id)
+				end
+			end
+			geo_string = table.concat(lines, "\n")
+			if #rules > 0 then
+				geo_string = geo_string .. "\n--------------------\n" ..
+					i18n.translate("Rules containing this value:") .. "\n" ..
+					table.concat(rules, "\n")
+			end
+		end
+	elseif bin and action == "extract" then
+		local prefix, list = value:match("^(geoip:)(.*)$")
+		if not prefix then prefix, list = value:match("^(geosite:)(.*)$") end
+		if prefix and list and list ~= "" then
+			local geo_type = prefix:sub(1, -2)
+			local file_path = (geo_type == "geoip") and geoip_path or geosite_path
+			local cmd = string.format("%s -type %s -action extract -input %s -list %s -lowmem=true",
+				shellquote(bin), shellquote(geo_type), shellquote(file_path), shellquote(list))
+			geo_string = sys.exec(cmd) or ""
+		end
+	end
+	if geo_string ~= "" then
+		return { content = geo_string }
+	end
+	return { content = i18n.translate("No results were found!") }
+end
+
+function handlers.subscribe_del_node(args)
+	local remark = args.remark or ""
+	if remark ~= "" then
+		sys.call("lua /usr/share/" .. appname .. "/subscribe.lua truncate " .. shellquote(remark) .. " > /dev/null 2>&1")
+	end
+	return { code = 1 }
+end
+
+function handlers.subscribe_del_all()
+	sys.call("lua /usr/share/" .. appname .. "/subscribe.lua truncate > /dev/null 2>&1")
+	return { code = 1 }
+end
+
+function handlers.subscribe_manual(args)
+	local section = args.section or ""
+	local current_url = args.url or ""
+	if section == "" or current_url == "" then
+		return { success = false, msg = "Missing section or URL, skip." }
+	end
+	local uci_url = api.sh_uci_get(c_config, section, "url")
+	if not uci_url or uci_url == "" then
+		return { success = false, msg = i18n.translate("Please save and apply before manually subscribing.") }
+	end
+	if uci_url ~= current_url then
+		api.sh_uci_set(c_config, section, "url", current_url, true)
+	end
+	sys.call("lua /usr/share/" .. appname .. "/subscribe.lua start " .. shellquote(section) .. " manual >/dev/null 2>&1 &")
+	return { success = true, msg = "Subscribe triggered." }
+end
+
+function handlers.subscribe_manual_all(args)
+	local sections = args.sections or ""
+	local urls = args.urls or ""
+	if sections == "" or urls == "" then
+		return { success = false, msg = "Missing section or URL, skip." }
+	end
+	local section_list = util.split(sections, ",")
+	local url_list = util.split(urls, ",")
+	for _, section in ipairs(section_list) do
+		local uci_url = api.sh_uci_get(c_config, section, "url")
+		if not uci_url or uci_url == "" then
+			return { success = false, msg = i18n.translate("Please save and apply before manually subscribing.") }
+		end
+	end
+	for i, section in ipairs(section_list) do
+		local current_url = url_list[i] or ""
+		local uci_url = api.sh_uci_get(c_config, section, "url")
+		if current_url ~= "" and uci_url ~= current_url then
+			api.sh_uci_set(c_config, section, "url", current_url, true)
+		end
+	end
+	sys.call("lua /usr/share/" .. appname .. "/subscribe.lua start all manual >/dev/null 2>&1 &")
+	return { success = true, msg = "Subscribe triggered." }
+end
+
+function handlers.server_status(args)
+	local id = args.id or ""
+	local running = false
+	if id ~= "" then
+		running = sys.call(string.format(
+			"/bin/busybox top -bn1 | grep -v 'grep' | grep %s | grep -iF %s >/dev/null",
+			shellquote(appname .. "_server/bin/"), shellquote(id)
+		)) == 0
+	end
+	return { index = args.index or 0, status = running }
+end
+
+function handlers.server_update_config(args)
+	local id = args.id
+	local data_t = args.data and jsonc.parse(args.data) or {}
+	if id and id ~= "" and type(data_t) == "table" and next(data_t) then
+		for k, v in pairs(data_t) do api.uci_set_s(id, k, v) end
+		api.uci_save_s()
+		return { code = 1 }
+	end
+	return { code = 0 }
+end
+
+function handlers.server_log(args)
+	local id = safe_basename(args.id or "")
+	if not id then return { code = 0, error = i18n.translate("Not enabled log") } end
+	local f_file = api.S_TMP_PATH .. "/" .. id .. ".log"
+	if fs.access(f_file) then
+		return { code = 1, content = fs.readfile(f_file) or "" }
+	end
+	return { code = 0, error = i18n.translate("Not enabled log") }
+end
+
+function handlers.server_get_log()
+	return { content = fs.readfile("/tmp/log/passwall2_server.log") or "" }
+end
+
+function handlers.server_clear_log()
+	fs.writefile("/tmp/log/passwall2_server.log", "\n")
+	return { code = 1 }
+end
+
+function handlers.app_version()
+	return { code = 1, data = api.get_version() }
+end
+
+function handlers.app_check()
+	return api.to_check_self()
+end
+
+function handlers.app_update(args)
+	local id = args.id
+	if not id or not id:match("^[%w_-]+$") then
+		return { code = 1, error = i18n.translate("Invalid download task.") }
+	end
+	local task = args.task
+	if task == "progress" then
+		return api.to_download_progress(appname, id, args.total_size)
+	elseif task == "install" then
+		return api.to_install_self(id, args.force, args.languages)
+	else
+		local part = tonumber(args.part) or 1
+		if part < 1 or part > 5 or part ~= math.floor(part) then
+			return { code = 1, error = i18n.translate("Invalid download task.") }
+		end
+		return api.to_download(appname, args.url, args.size, id .. part, part > 1)
+	end
+end
+
+function handlers.com_version(args)
+	local name = args.name or ""
+	if not com[name] then return { code = 0 } end
+	return { code = 1, data = api.get_app_version(name) }
+end
+
+function handlers.com_check(args)
+	local name = args.name or ""
+	if not com[name] then return { code = 1, error = "Unknown component" } end
+	return api.to_check("", name)
+end
+
+function handlers.com_update(args)
+	local name = args.name or ""
+	if not com[name] then return { code = 1, error = "Unknown component" } end
+	local task = args.task
+	if task == "progress" then
+		return api.to_download_progress(name, args.id, args.total_size)
+	elseif task == "extract" then
+		return api.to_extract(name, args.file, args.subfix)
+	elseif task == "move" then
+		return api.to_move(name, args.file)
+	else
+		return api.to_download(name, args.url, args.size, args.id)
+	end
+end
+
+function handlers.create_backup()
+	local date = os.date("%y%m%d%H%M")
+	local filename = "passwall2-" .. date .. "-backup.tar.gz"
+	local tar_file = "/tmp/" .. filename
+	fs.remove(tar_file)
+	local rc = sys.call("tar -czf " .. shellquote(tar_file) .. " " .. table.concat(backup_files, " ") .. " >/dev/null 2>&1")
+	if rc ~= 0 or not fs.access(tar_file) then
+		return { code = 0, error = "Backup failed" }
+	end
+	local raw = fs.readfile(tar_file) or ""
+	fs.remove(tar_file)
+	return { code = 1, filename = filename, data = nixio.bin.b64encode(raw) }
+end
+
+function handlers.restore_backup(args)
+	local filename = safe_basename(args.filename or "")
+	local chunk = args.chunk
+	local chunk_index = tonumber(args.chunk_index or -1)
+	local total_chunks = tonumber(args.total_chunks or -1)
+	if not filename then return { status = "error", message = "Missing or invalid filename" } end
+	if not chunk then return { status = "error", message = "Missing chunk data" } end
+	local file_path = "/tmp/" .. filename
+	local decoded = nixio.bin.b64decode(chunk)
+	if not decoded then return { status = "error", message = "Base64 decode failed" } end
+	local mode = (chunk_index == 0) and "w" or "a"
+	local fp = io.open(file_path, mode)
+	if not fp then return { status = "error", message = "Failed to open file: " .. file_path } end
+	fp:write(decoded)
+	fp:close()
+	if chunk_index + 1 == total_chunks then
+		uci:revert(c_config)
+		fs.writefile("/tmp/log/passwall2.log", "\n")
+		api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration file uploaded successfully…")))
+		local temp_dir = "/tmp/passwall2_bak"
+		sys.call("rm -rf " .. shellquote(temp_dir) .. " && mkdir -p " .. shellquote(temp_dir))
+		local result
+		if sys.call("tar -xzf " .. shellquote(file_path) .. " -C " .. shellquote(temp_dir) .. " >/dev/null 2>&1") == 0 then
+			for _, bf in ipairs(backup_files) do
+				local tf = temp_dir .. bf
+				if fs.access(tf) then
+					sys.call("cp -f " .. shellquote(tf) .. " " .. shellquote(bf))
+				end
+			end
+			api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration restored successfully…")))
+			api.log(0, string.format(" * PassWall2 %s", i18n.translate("Service restarting…")))
+			sys.call("/etc/init.d/passwall2 restart > /dev/null 2>&1 &")
+			sys.call("/etc/init.d/passwall2_server restart > /dev/null 2>&1 &")
+			result = { status = "success", message = "Upload completed" }
+		else
+			api.log(0, string.format(" * PassWall2 %s", i18n.translate("Configuration file decompression failed, please try again!")))
+			result = { status = "error", message = "Decompression failed" }
+		end
+		sys.call("rm -rf " .. shellquote(temp_dir))
+		fs.remove(file_path)
+		return result
+	end
+	return { status = "success", message = "Chunk received" }
+end
+
+function handlers.reset_config()
+	uci:revert(c_config)
+	fs.writefile("/tmp/log/passwall2.log", "\n")
+	sys.call("/etc/init.d/passwall2 stop >/dev/null 2>&1")
+	sys.call('[ -f "/usr/share/passwall2/0_default_config" ] && cp -f /usr/share/passwall2/0_default_config /etc/config/passwall2')
+	return { code = 1 }
+end
+
+function handlers.show_menu()
+	api.sh_uci_del(c_config, "@global[0]", "hide_from_luci", true)
+	set_menu_visibility(false)
+	sys.call("(rm -rf /tmp/luci-*; sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1) &")
+	return { code = 1 }
+end
+
+function handlers.hide_menu()
+	api.sh_uci_set(c_config, "@global[0]", "hide_from_luci", "1", true)
+	set_menu_visibility(true)
+	sys.call("(rm -rf /tmp/luci-*; sleep 1; /etc/init.d/rpcd restart >/dev/null 2>&1) &")
+	return { code = 1 }
+end
+
+function handlers.fetch_certsha256(args)
+	local id = args.id or ""
+	local address = (id ~= "") and uci_get(id, "address") or ""
+	local port = (id ~= "") and uci_get(id, "port") or 0
+	local sni = (id ~= "") and uci_get(id, "tls_serverName") or ""
+	sni = (sni ~= "") and sni or address
+	if address == "" or tonumber(port) == 0 then
+		return { code = 0 }
+	end
+	local data = api.fetch_cert_sha256(address, port, sni, 5)
+	return (data and data ~= "") and { code = 1, data = data } or { code = 0 }
+end
+
+function handlers.gen_wireguard_key()
+	local key = api.gen_wireguard_key()
+	if key then return { code = 1, data = key } end
+	return { code = 0 }
+end
+
+function handlers.gen_uuid()
+	return { uuid = api.gen_uuid() }
+end
+
+function handlers.gen_random_char(args)
+	local len = tonumber(args.length)
+	if len and len > 0 and len <= 64 then
+		return { result = api.gen_random_char(len) }
+	end
+	return { result = api.gen_random_char() }
+end
+
+-- Entry point ("call")
+local fn = handlers[arg[2]]
+if not fn then
+	write_json({ error = "Method not found" })
+	os.exit(1)
+end
+local args = read_input()
+local ok, res = pcall(fn, args)
+if ok then
+	write_json(res)
+else
+	write_json({ code = 0, error = tostring(res) })
+end

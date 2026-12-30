@@ -1,0 +1,49 @@
+{
+	"luci-app-passwall2": {
+		"description": "Grant UCI and RPC access for luci-app-passwall2",
+		"read": {
+			"uci": [ "passwall2", "passwall2_server", "firewall" ],
+			"ubus": {
+				"luci.passwall2": [
+					"get_env",
+					"get_network_info",
+					"get_valid_nodes",
+					"get_node",
+					"get_shunt_rules",
+					"get_now_use_node",
+					"get_log",
+					"get_redir_log",
+					"get_socks_log",
+					"get_rule_status",
+					"index_status",
+					"haproxy_status",
+					"socks_status",
+					"connect_status",
+					"ping_node",
+					"urltest_node",
+					"gen_client_config",
+					"geo_view",
+					"server_status",
+					"server_log",
+					"server_get_log",
+					"app_version",
+					"com_version",
+					"app_check",
+					"com_check",
+					"read_file",
+					"fetch_certsha256",
+					"gen_wireguard_key",
+					"gen_uuid",
+					"gen_random_char",
+					"create_backup"
+				]
+			}
+		},
+		"write": {
+			"uci": [ "passwall2", "passwall2_server" ],
+			"ubus": {
+				"luci.passwall2": [ "*" ]
+			}
+		}
+	}
+}

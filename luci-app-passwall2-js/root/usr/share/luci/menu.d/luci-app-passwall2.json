@@ -1,0 +1,167 @@
+{
+	"admin/services/passwall2": {
+		"title": "PassWall 2",
+		"order": 0,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-passwall2" ],
+			"uci": { "passwall2": true }
+		}
+	},
+	"admin/services/passwall2/settings": {
+		"title": "Basic Settings",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/global"
+		}
+	},
+	"admin/services/passwall2/node_list": {
+		"title": "Node List",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/node_list"
+		}
+	},
+	"admin/services/passwall2/node_subscribe": {
+		"title": "Node Subscribe",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/node_subscribe"
+		}
+	},
+	"admin/services/passwall2/other": {
+		"title": "Other Settings",
+		"order": 92,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/other"
+		}
+	},
+	"admin/services/passwall2/haproxy": {
+		"title": "Load Balancing",
+		"order": 93,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/haproxy"
+		},
+		"depends": {
+			"fs": { "/usr/sbin/haproxy": "executable" }
+		}
+	},
+	"admin/services/passwall2/app_update": {
+		"title": "App Update",
+		"order": 95,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/app_update"
+		}
+	},
+	"admin/services/passwall2/rule": {
+		"title": "Rule Manage",
+		"order": 96,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/rule"
+		}
+	},
+	"admin/services/passwall2/geoview": {
+		"title": "Geo View",
+		"order": 97,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/geoview"
+		},
+		"depends": {
+			"fs": { "/usr/bin/geoview": "executable" }
+		}
+	},
+	"admin/services/passwall2/acl": {
+		"title": "Access control",
+		"order": 98,
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/acl"
+		}
+	},
+	"admin/services/passwall2/server": {
+		"title": "Server-Side",
+		"order": 99,
+		"action": {
+			"type": "view",
+			"path": "passwall2/server/index"
+		}
+	},
+	"admin/services/passwall2/log": {
+		"title": "Runtime Logs",
+		"order": 999,
+		"action": {
+			"type": "view",
+			"path": "passwall2/log/log"
+		}
+	},
+	"admin/services/passwall2/node_config": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/node_config"
+		}
+	},
+	"admin/services/passwall2/node_subscribe_config": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/node_subscribe_config"
+		}
+	},
+	"admin/services/passwall2/shunt_rules": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/shunt_rules"
+		}
+	},
+	"admin/services/passwall2/socks_config": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/socks_config"
+		}
+	},
+	"admin/services/passwall2/acl_config": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/client/acl_config"
+		}
+	},
+	"admin/services/passwall2/server_config": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/server/server_config"
+		}
+	},
+	"admin/services/passwall2/server_user_config": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/server/user_config"
+		}
+	},
+	"admin/services/passwall2/log_viewer": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/log/viewer"
+		}
+	},
+	"admin/services/passwall2/show": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/show"
+		}
+	},
+	"admin/services/passwall2/hide": {
+		"action": {
+			"type": "view",
+			"path": "passwall2/hide"
+		}
+	}
+}

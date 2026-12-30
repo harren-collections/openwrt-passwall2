@@ -1,0 +1,39 @@
+#!/bin/sh
+
+if [ -e "/etc/config/ucitrack" ]; then
+	uci -q batch <<-EOF
+		delete ucitrack.@passwall2[-1]
+		add ucitrack passwall2
+		set ucitrack.@passwall2[-1].init=passwall2
+		commit ucitrack
+EOF
+fi
+
+uci -q batch <<-EOF
+	set uhttpd.main.max_requests=50
+	commit uhttpd
+EOF
+
+chmod +x /usr/share/passwall2/luci_update.sh 2>/dev/null
+[ -f "/usr/libexec/rpcd/luci.passwall2" ] && chmod +x /usr/libexec/rpcd/luci.passwall2
+
+if [ "$(uci -q get passwall2.@global[0].hide_from_luci)" = "1" ]; then
+	lua -e '
+		local fs = require "nixio.fs"
+		local jsonc = require "luci.jsonc"
+		local p = "/usr/share/luci/menu.d/luci-app-passwall2.json"
+		local d = jsonc.parse(fs.readfile(p) or "")
+		if d and d["admin/services/passwall2"] then
+			d["admin/services/passwall2"].title = nil
+			fs.writefile(p, jsonc.stringify(d, true) .. "\n")
+		end
+	' 2>/dev/null
+fi
+
+rm -rf /tmp/etc/passwall2_tmp
+
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
+rm -rf /tmp/luci-modulecache
+killall -HUP rpcd 2>/dev/null
+
+exit 0
