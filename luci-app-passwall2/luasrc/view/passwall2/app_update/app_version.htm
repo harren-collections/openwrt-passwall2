@@ -155,7 +155,11 @@ local com = self.com
 			return;
 		}
 		var downloadList = [appInfo.data];
-		if (app === appname && Array.isArray(appInfo.i18n)) downloadList = downloadList.concat(appInfo.i18n);
+		// Self update: luci-app-passwall2, passwall2 (core), then luci-i18n-passwall2-*.
+		if (app === appname) {
+			downloadList.push(appInfo.core);
+			if (Array.isArray(appInfo.i18n)) downloadList = downloadList.concat(appInfo.i18n);
+		}
 		for (var i = 0; i < downloadList.length; i++) {
 			if (!downloadList[i] || !downloadList[i].browser_download_url) {
 				onRequestError(btn, updateFailedText);

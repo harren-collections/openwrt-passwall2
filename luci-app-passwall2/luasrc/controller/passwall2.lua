@@ -721,7 +721,8 @@ function app_update()
 		result = api.to_install_self(id, http.formvalue("force"), http.formvalue("languages"))
 	else
 		local part = tonumber(http.formvalue("part")) or 1
-		if part < 1 or part > 5 or part ~= math.floor(part) then
+		-- 1 = luci-app-passwall2, 2 = passwall2 (core), 3..6 = luci-i18n-passwall2-*
+		if part < 1 or part > 6 or part ~= math.floor(part) then
 			http_write_json({code = 1, error = i18n.translate("Invalid download task.")})
 			return
 		end

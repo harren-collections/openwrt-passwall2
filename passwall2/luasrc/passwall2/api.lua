@@ -1512,7 +1512,7 @@ function to_download_progress(app_name, task_id, total_size)
 	local downloaded
 	if app_name == appname then
 		downloaded = 0
-		for part = 1, 5 do
+		for part = 1, 6 do
 			downloaded = downloaded + (tonumber((fs.stat(tmp_file .. part, "size"))) or 0)
 		end
 	else
@@ -1657,9 +1657,13 @@ function get_version()
 	local version_file = CACHE_PATH .. "/passwall2_version"
 	local version = trim(fs.readfile(version_file) or "")
 	if version == "" then
-		version = trim(sys.exec("opkg list-installed luci-app-passwall2 2>/dev/null | awk '{print $3}'") or "")
-		if version == "" then
-			version = trim(sys.exec("apk --no-network list --installed luci-app-passwall2 2>/dev/null | awk '{print $1}' | cut -d'-' -f4-") or "")
+		-- Prefer the LuCI package version; fall back to the core package when LuCI is not installed.
+		for _, pkg in ipairs({"luci-app-" .. appname, appname}) do
+			version = trim(sys.exec("opkg list-installed " .. pkg .. " 2>/dev/null | awk '{print $3}'") or "")
+			if version == "" then
+				version = trim(sys.exec("apk --no-network list --installed " .. pkg .. " 2>/dev/null | awk '{print $1}' | sed -n 's/^" .. pkg .. "-\\([0-9].*\\)$/\\1/p'") or "")
+			end
+			if version ~= "" then break end
 		end
 		if version ~= "" then
 			fs.mkdirr(CACHE_PATH)
@@ -1724,15 +1728,17 @@ function to_check_self()
 	local language_version = remote_version:match("^(%d+%.%d+%.%d+)") or remote_version
 	local apk = sys.call("command -v apk >/dev/null 2>&1") == 0
 	local main_name = "luci-app-" .. appname .. (apk and "-" .. package_version .. ".apk" or "_" .. package_version .. "_all.ipk")
+	local core_name = appname .. (apk and "-" .. package_version .. ".apk" or "_" .. package_version .. "_all.ipk")
 	local languages = self_update_languages()
 	local wanted, found = {}, {}
 	for _, code in ipairs(languages) do
 		local name = "luci-i18n-" .. appname .. "-" .. code .. (apk and "-" .. language_version .. ".apk" or "_" .. language_version .. "_all.ipk")
 		wanted[name] = code
 	end
-	local main
+	local main, core
 	for _, asset in ipairs(release.assets or {}) do
 		if asset.name == main_name then main = asset end
+		if asset.name == core_name then core = asset end
 		if wanted[asset.name] then found[wanted[asset.name]] = asset end
 	end
 	local selected = {}
@@ -1740,14 +1746,14 @@ function to_check_self()
 		if not found[code] then return {code = 1, error = i18n.translate("Get remote version info failed.")} end
 		selected[#selected + 1] = found[code]
 	end
-	if not main then return {code = 1, error = i18n.translate("Get remote version info failed.")} end
-	local assets = {main}
+	if not main or not core then return {code = 1, error = i18n.translate("Get remote version info failed.")} end
+	local assets = {main, core}
 	for _, asset in ipairs(selected) do assets[#assets + 1] = asset end
 	cache_update_digests(appname, assets)
 	return {
 		code = 0, has_update = compare_versions(local_version, "<", remote_version),
 		local_version = local_version, remote_version = remote_version, html_url = release.html_url,
-		data = main, i18n = selected, languages = table.concat(languages, ",")
+		data = main, core = core, i18n = selected, languages = table.concat(languages, ",")
 	}
 end
 
@@ -1765,12 +1771,14 @@ function to_install_self(id, force, languages)
 	local status = status_dir .. "/" .. id .. ".json"
 	fs.mkdir(dir)
 	fs.mkdir(status_dir)
-	if exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. "1", dir .. "/luci-app-" .. appname .. extension}) ~= 0 then
+	-- Download parts: 1 = luci-app-passwall2, 2 = passwall2 (core), 3.. = luci-i18n-passwall2-*.
+	if exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. "1", dir .. "/luci-app-" .. appname .. extension}) ~= 0 or
+		exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. "2", dir .. "/" .. appname .. extension}) ~= 0 then
 		remove(dir)
 		return {code = 1}
 	end
 	for part, code in ipairs(selected) do
-		if exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. (part + 1), dir .. "/luci-i18n-" .. appname .. "-" .. code .. extension}) ~= 0 then
+		if exec("/bin/mv", {"/tmp/" .. appname .. "_download." .. id .. (part + 2), dir .. "/luci-i18n-" .. appname .. "-" .. code .. extension}) ~= 0 then
 			remove(dir)
 			return {code = 1}
 		end

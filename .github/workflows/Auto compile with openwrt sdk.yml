@@ -42,8 +42,15 @@ jobs:
         env:
           url_tags: https://api.github.com/repos/${{ env.passwall2 }}/releases/latest
         run: |
-          cd luci-app-passwall2
-          latest_version=$(awk -F ':=' '/^PKG_VERSION:=|^PKG_RELEASE:=/ {print $2}' Makefile | sed ':a;N;s/\$(PKG_VERSION)-//;s/\n$//;s/\n/-/;ba')
+          get_version() {
+            awk -F ':=' '/^PKG_VERSION:=|^PKG_RELEASE:=/ {print $2}' "$1" | sed ':a;N;s/\$(PKG_VERSION)-//;s/\n$//;s/\n/-/;ba'
+          }
+          latest_version=$(get_version luci-app-passwall2/Makefile)
+          core_version=$(get_version passwall2/Makefile)
+          if [ "$latest_version" != "$core_version" ]; then
+            echo "Version mismatch: luci-app-passwall2=$latest_version passwall2=$core_version"
+            exit 1
+          fi
           echo "latest_version=${latest_version}" >> $GITHUB_OUTPUT
 
           prerelease=$([ "${{ github.ref_name }}" == "main" ] && echo false || echo true)
@@ -185,6 +192,7 @@ jobs:
           echo "CONFIG_LUCI_LANG_ru=y" >> .config
           echo "CONFIG_LUCI_LANG_zh_Hans=y" >> .config
           echo "CONFIG_LUCI_LANG_zh_Hant=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2=m" >> .config
           echo "CONFIG_PACKAGE_luci-app-passwall2=m" >> .config
 
       - name: Compile passwall2 [apk]
@@ -192,10 +200,12 @@ jobs:
         run: |
           cd sdk
           make defconfig
-          echo "make package/luci-app-passwall2/{clean,compile} -j$(nproc)"
-          make package/luci-app-passwall2/{clean,compile} -j$(nproc) V=s || make package/luci-app-passwall2/{clean,compile} -j1 V=s
+          for package in passwall2 luci-app-passwall2; do
+            echo "make package/$package/{clean,compile} -j$(nproc)"
+            make package/$package/{clean,compile} -j$(nproc) V=s || make package/$package/{clean,compile} -j1 V=s
+          done
           mkdir -p upload
-          mv bin/packages/*/passwall2/luci-* upload/
+          mv bin/packages/*/passwall2/luci-* bin/packages/*/passwall2/passwall2[-_]* upload/
           make clean
           cd upload
           echo "status=success" >> $GITHUB_OUTPUT
@@ -217,10 +227,12 @@ jobs:
           config_apk_line=$(grep -n "USE_APK" Config-build.in | awk -F ':' '{print $1}')
           [ -n "$config_apk_line" ] && sed -n $(expr ${config_apk_line} + 2)p Config-build.in | grep "default y" >/dev/null ; [ $? == 0 ] && sed -i "$(expr ${config_apk_line} + 2)s/y/n/" Config-build.in
           make defconfig
-          echo "make package/luci-app-passwall2/{clean,compile} -j$(nproc)"
-          make package/luci-app-passwall2/{clean,compile} -j$(nproc) V=s || make package/luci-app-passwall2/{clean,compile} -j1 V=s
+          for package in passwall2 luci-app-passwall2; do
+            echo "make package/$package/{clean,compile} -j$(nproc)"
+            make package/$package/{clean,compile} -j$(nproc) V=s || make package/$package/{clean,compile} -j1 V=s
+          done
           mkdir -p upload
-          mv bin/packages/*/passwall2/luci-* upload/
+          mv bin/packages/*/passwall2/luci-* bin/packages/*/passwall2/passwall2[-_]* upload/
           make clean
           cd upload
           echo "status=success" >> $GITHUB_OUTPUT
@@ -400,16 +412,17 @@ jobs:
           echo "CONFIG_AUTOREMOVE=n" >> .config
           echo "CONFIG_SIGNED_PACKAGES=n" >> .config
           echo "CONFIG_PACKAGE_luci-app-passwall2=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs=y" >> .config
-          echo "CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_Basic_Core_All=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_Iptables_Transparent_Proxy=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_Nftables_Transparent_Proxy=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_Haproxy=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_Shadowsocks_Rust_Client=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_Shadowsocks_Rust_Server=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_ShadowsocksR_Libev_Client=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_ShadowsocksR_Libev_Server=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_Simple_Obfs=y" >> .config
+          echo "CONFIG_PACKAGE_passwall2_INCLUDE_V2ray_Plugin=y" >> .config
           make defconfig
 
       - name: apk compile

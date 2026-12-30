@@ -17,44 +17,57 @@ PassWall2 is a powerful LuCI web interface application for OpenWrt that provides
 ```
 **Visit [GitHub Releases](https://github.com/Openwrt-Passwall/openwrt-passwall2/releases/latest) to download the correct package for your system.**
 
+PassWall2 is split into two packages, and both are required for the web interface:
+
+| Package | Content |
+|-|-|
+| `passwall2` | Core service scripts only (init scripts, iptables/nftables rules, subscription/rule updaters, config generators). Can run without LuCI. |
+| `luci-app-passwall2` | LuCI web interface. Depends on `passwall2`. |
+
 Choose the package format based on your **router's OpenWrt package manager**:
 
 ### For OpenWrt with OPKG 
 
-1. **Download the IPK package** from the releases page  
-   Look for `luci-app-passwall2_{VERSION}_all.ipk` in the Assets section.  
+1. **Download the IPK packages** from the releases page  
+   Look for `passwall2_{VERSION}_all.ipk` and `luci-app-passwall2_{VERSION}_all.ipk` in the Assets section.  
    > **Note:** If you need localization (Chinese/Persian), download the corresponding language package as well (e.g., `luci-i18n-passwall2-zh-cn...` or `...-fa...`).
 
 2. **Upload to your router** (via SCP, LuCI upload, or wget):
    ```bash
    # Replace {VERSION} with the actual version (e.g., 26.2.5-1)
+   wget https://github.com/Openwrt-Passwall/openwrt-passwall2/releases/download/{VERSION}/passwall2_{VERSION}_all.ipk
    wget https://github.com/Openwrt-Passwall/openwrt-passwall2/releases/download/{VERSION}/luci-app-passwall2_{VERSION}_all.ipk
    ```
 
 3. **Install:**
    ```bash
    opkg update
-   opkg install luci-app-passwall2_*.ipk
+   opkg install passwall2_*.ipk luci-app-passwall2_*.ipk
    ```
+
+   > **Upgrading from a release before the split** (where the core scripts were part of `luci-app-passwall2`): add `--force-overwrite` once, e.g. `opkg install --force-overwrite passwall2_*.ipk luci-app-passwall2_*.ipk`.
    
    > If installation fails due to missing dependencies (e.g., `xray-core`), you need to add the PassWall packages feed to `/etc/opkg/customfeeds.conf`.
 
 ### For OpenWrt with APK 
 
-1. **Download the APK package** from the releases page  
-   Look for `luci-app-passwall2_{VERSION}_all.apk` in the Assets section.
+1. **Download the APK packages** from the releases page  
+   Look for `passwall2-{VERSION}.apk` and `luci-app-passwall2-{VERSION}.apk` in the Assets section.
    > **Note:** If you need localization (Chinese/Persian), download the corresponding language package as well (e.g., `luci-i18n-passwall2-zh-cn...` or `...-fa...`).
 
 2. **Upload to your router** (via SCP, LuCI upload, or wget):
    ```bash
    # Replace {VERSION} with the actual version (e.g., 26.2.5-1)
-   wget https://github.com/Openwrt-Passwall/openwrt-passwall2/releases/download/{VERSION}/luci-app-passwall2_{VERSION}_all.apk
+   wget https://github.com/Openwrt-Passwall/openwrt-passwall2/releases/download/{VERSION}/passwall2-{VERSION}.apk
+   wget https://github.com/Openwrt-Passwall/openwrt-passwall2/releases/download/{VERSION}/luci-app-passwall2-{VERSION}.apk
    ```
 
 3. **Install:**
    ```bash
-   apk add --allow-untrusted luci-app-passwall2_*.apk
+   apk add --allow-untrusted passwall2-*.apk luci-app-passwall2-*.apk
    ```
+
+   > **Upgrading from a release before the split**: add `--force-overwrite` once.
    
    > ⚠️ **Security Note:** `--allow-untrusted` bypasses package signature verification. 
 
@@ -104,7 +117,9 @@ apk update
 ```bash
 apk add tcping geoview # add other dependencies
 
-apk add luci-app-passwall2
+apk add luci-app-passwall2 # pulls in passwall2 automatically
+# or, for the core scripts only (no web interface):
+# apk add passwall2
 ```
 
 5. Restart LuCI
@@ -125,7 +140,7 @@ apk add luci-app-passwall2
 - Sufficient storage for packages (varies by protocol selection)
 
 ### Core Dependencies
-The following packages should be resolved automatically by the package manager (if available in your feeds):
+The following packages (dependencies of `passwall2`) should be resolved automatically by the package manager (if available in your feeds):
 
 - `coreutils`, `coreutils-base64`, `coreutils-nohup`
 - `curl`, `ip-full`, `libuci-lua`, `lua`, `luci-compat`, `luci-lib-jsonc`

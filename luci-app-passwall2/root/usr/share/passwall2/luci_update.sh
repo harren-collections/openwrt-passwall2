@@ -9,19 +9,31 @@ acl_file="/usr/share/rpcd/acl.d/luci-app-${CONFIG}.json"
 acl_md5_before=$(md5sum "$acl_file" 2>/dev/null | awk '{print $1}')
 
 [ "$manager" = apk ] && extension=apk || extension=ipk
-set -- "$dir/luci-app-${CONFIG}.${extension}"
+set -- "$dir/${CONFIG}.${extension}" "$dir/luci-app-${CONFIG}.${extension}"
 for package in "$dir"/luci-i18n-${CONFIG}-*.${extension}; do
 	[ -f "$package" ] && set -- "$@" "$package"
 done
 
+# Releases before the package split shipped the core scripts inside
+# luci-app-passwall2. When the core package is not installed yet, its files
+# are still owned by the old luci-app-passwall2 and must be taken over.
+migrate=0
+if [ "$manager" = apk ]; then
+	apk info -e "${CONFIG}" >/dev/null 2>&1 || migrate=1
+else
+	[ -s "/usr/lib/opkg/info/${CONFIG}.control" ] || migrate=1
+fi
+
 if [ "$manager" = apk ]; then
 	extra=""
 	[ "$force" = 1 ] && extra="--force-reinstall --force-overwrite"
+	[ "$force" != 1 ] && [ "$migrate" = 1 ] && extra="--force-overwrite"
 	apk add --allow-untrusted $extra "$@"
 	result=$?
 else
 	extra=""
 	[ "$force" = 1 ] && extra="--force-reinstall"
+	[ "$migrate" = 1 ] && extra="$extra --force-overwrite"
 	opkg install $extra "$@"
 	result=$?
 fi
